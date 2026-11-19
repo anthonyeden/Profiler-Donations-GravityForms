@@ -484,7 +484,12 @@ class GFProfilerCommon extends GFFeedAddOn {
         if($fromValidatorProcessPFGateway === false) {
             // Save Profiler response data back to the form entry
             $logsToStore = json_encode($pfResponse, JSON_PRETTY_PRINT);
-            $logsToStore = str_replace($postData['cardnumber'], "--REDACTED--", $logsToStore);
+
+            if(isset($postData['cardnumber'])) {
+                // Legacy card number field redaction - users shouldn't using this these days anyway
+                $logsToStore = str_replace($postData['cardnumber'], "--REDACTED--", $logsToStore);
+            }
+
             $logsToStore = str_replace($postData[$this->apifield_apikey], "--REDACTED--", $logsToStore);
             $logsToStore = str_replace($postData[$this->apifield_apipass], "--REDACTED--", $logsToStore);
 
@@ -1233,7 +1238,7 @@ class GFProfilerCommon extends GFFeedAddOn {
         // This is called after the form is submitted. It triggers a pre-auth cancellation.
 
         if(!isset($form['stripe_immediate_refund']) || $form['stripe_immediate_refund'] != 1) {
-            return $result;
+            return;
         }
 
         // Prevent this function from running multiple times for the same entry
