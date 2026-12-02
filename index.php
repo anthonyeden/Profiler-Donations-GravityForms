@@ -3,7 +3,7 @@
 Plugin Name: Profiler Integration for Gravity Forms
 Plugin URI: https://mediarealm.com.au/
 Description: Integrates Gravity Forms with Profiler, enabling donation data and more to be sent directly to Profiler.
-Version: 2.7.3
+Version: 2.8.0
 
 Author: Media Realm
 Author URI: https://www.mediarealm.com.au/

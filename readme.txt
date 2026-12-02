@@ -2,8 +2,8 @@
 Contributors: anthonyeden
 Tags: gravity-forms, fundraising, crm, donation, profiler
 Requires at least: 6.0
-Tested up to: 6.9
-Stable tag: 2.7.3
+Tested up to: 7.1.5
+Stable tag: 2.8.0
 Requires PHP: 7.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -21,6 +21,16 @@ A Wordpress plugin to integrate your Gravity Forms with Profiler CRM. You can se
 2. Configure the plugin, and Profiler, based on these instructions: https://support.profiler.net.au/kb/linking-a-payment-donation-gravity-form-to-profiler-using-the-plugin/
 
 == Changelog ==
+
+= 2.8.0 =
+
+NOTE: When upgrading from Gravity Forms Stripe v6.0.3. to v7.0, please test your forms and integrations thoroughly. This is a major update, and things may break.
+
+* Stripe: Update the 'immediate refund' option to perform a pre-authorisation and cancellation (instead of capture and refund). This improves the experience for Pledge Update workflows.
+* Entry Metabox: Add support for multiple feeds per form
+* Amounts: Fix a bug where amounts are not parsed for specific product fields
+* Use WordPress's ca-bundle.crt file instead of the version previously bundled with this plugin (only used if selected in feed options).
+* Purpose Codes: Fix a type in the API field
 
 = 2.7.3 =
 
