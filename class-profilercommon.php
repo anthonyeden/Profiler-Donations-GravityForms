@@ -27,9 +27,13 @@ class GFProfilerCommon extends GFFeedAddOn {
         // Stripe - force Customer creation
         add_filter('gform_stripe_customer_id',              array($this, 'stripe_customer_id'), 10, 4);
         add_action('gform_stripe_customer_after_create',    array($this, 'stripe_customer_id_save'), 10, 4);
+        add_filter('gform_stripe_customer_required_for_payments', array($this, 'stripe_customer_required'), 10, 4);
         add_filter('gform_stripe_charge_pre_create',        array($this, 'stripe_payment_intent'), 10, 5);
         add_filter('gform_stripe_charge_description',       array($this, 'stripe_payment_description'), 10, 5);
         add_filter('gform_stripe_payment_element_initial_payment_information', array($this, 'stripe_elements_setup'), 10, 3);
+        add_action('gform_pre_enqueue_scripts',             array($this, 'stripe_elements_enqueue'), 10, 1);
+        add_filter('gform_is_delayed_pre_process_feed',     array($this, 'stripe_delay_feed'), 10, 4);
+        add_action('gform_post_payment_action',             array($this, 'stripe_process_completed_feed'), 10, 2);
 
         // Stripe - allow immediate refund upon payment success - Designed for Card Update workflows
         add_filter('gform_form_settings_fields',                        array($this, 'stripe_refund_form_setting'), 10, 2);
@@ -344,18 +348,28 @@ class GFProfilerCommon extends GFFeedAddOn {
             $postData[$this->apifield_formurl] = $entry['source_url'];
         }
 
-        if(isset($entry['transaction_id']) && substr($entry['transaction_id'], 0, 3) == "pi_") {
+        if(defined('GF_STRIPE_VERSION') && version_compare(GF_STRIPE_VERSION, '7.0', '>=') && isset($entry['transaction_id']) && (strpos($entry['transaction_id'], 'pi_') === 0 || strpos($entry['transaction_id'], 'sub_') === 0)) {
+
+            $stripe_details = $this->stripe_get_gateway_details($entry, $form);
+
+            if(is_wp_error($stripe_details)) {
+                error_log('STRIPE/PROFILER PAYMENT DETAILS ERROR: ' . $stripe_details->get_error_message());
+                GFAPI::add_note($entry['id'], 0, '', 'Stripe payment details could not be retrieved: ' . $stripe_details->get_error_message(), $this->_slug, 'error');
+            } else {
+                $postData['paymentGatewayCustomerId'] = $stripe_details['customer'];
+                $postData['gatewayCardToken'] = $stripe_details['payment_method'];
+            }
+
+        } elseif(isset($entry['transaction_id']) && substr($entry['transaction_id'], 0, 3) == "pi_") {
             // Stripe Payment - find the Customer ID and Card ID, and pass it to the PF API
 
             try {
-                if(!class_exists('\Stripe\Stripe')) {
-                    require_once(plugin_dir_path(__DIR__) . 'gravityformsstripe/includes/autoload.php');
-                }
+                $this->load_stripe_sdk();
 
                 // Set Stripe API key.
                 $stripe_options = get_option('gravityformsaddon_gravityformsstripe_settings');
                 \Stripe\Stripe::setApiKey( $stripe_options[$stripe_options['api_mode'] . '_secret_key'] );
-                
+
                 // Get the Payment Intent
                 $payment_intent = \Stripe\PaymentIntent::retrieve($entry['transaction_id']);
 
@@ -1150,6 +1164,175 @@ class GFProfilerCommon extends GFFeedAddOn {
         return $customer;
     }
 
+    public function stripe_customer_required($required, $form, $entry, $feed) {
+        return $required || (!empty($form['id']) && $this->has_feed($form['id']));
+    }
+
+    private function load_stripe_sdk() {
+        if(class_exists('\Stripe\Stripe')) {
+            return;
+        }
+
+        $sdk_path = plugin_dir_path(__DIR__) . 'gravityformsstripe/' . (defined('GF_STRIPE_VERSION') && version_compare(GF_STRIPE_VERSION, '7.0', '>=') ? 'deprecated/' : '') . 'includes/autoload.php';
+
+        if(!is_readable($sdk_path)) {
+            throw new RuntimeException('The Gravity Forms Stripe SDK autoloader could not be found.');
+        }
+
+        require_once($sdk_path);
+
+        if(!class_exists('\Stripe\Stripe')) {
+            throw new RuntimeException('The Gravity Forms Stripe SDK could not be loaded.');
+        }
+    }
+
+    private function stripe_api_for_entry($entry, $form) {
+        if(!function_exists('gf_stripe')) {
+            return new WP_Error('stripe_unavailable', 'The Stripe add-on is unavailable.');
+        }
+
+        $stripe = gf_stripe();
+        $feed = $stripe->get_payment_feed($entry, $form);
+
+        if(!$feed || is_wp_error($feed)) {
+            return new WP_Error('stripe_feed_not_found', 'The Stripe payment feed could not be found for this entry.');
+        }
+
+        if($stripe->is_feed_stripe_connect_enabled($feed['id'])) {
+            return $stripe->include_stripe_api($stripe->get_api_mode($feed['meta'], $feed['id']), $feed['meta']);
+        }
+
+        return $stripe->include_stripe_api();
+    }
+
+    private function stripe_object_id($value) {
+        if(is_object($value)) {
+            $value = isset($value->id) ? $value->id : '';
+        } elseif(is_array($value)) {
+            $value = isset($value['id']) ? $value['id'] : '';
+        }
+
+        return is_string($value) ? $value : '';
+    }
+
+    private function stripe_get_gateway_details($entry, $form) {
+        $api = $this->stripe_api_for_entry($entry, $form);
+        if(is_wp_error($api)) {
+            return $api;
+        }
+
+        $transaction_id = $entry['transaction_id'];
+        if(strpos($transaction_id, 'sub_') === 0) {
+            $subscription = $api->get_subscription($transaction_id, array('expand' => array('latest_invoice.payment_intent')));
+            if(is_wp_error($subscription)) {
+                return $subscription;
+            }
+            if(!$subscription) {
+                return new WP_Error('stripe_subscription_not_found', 'The Stripe subscription could not be found.');
+            }
+
+            $customer_id = $this->stripe_object_id($subscription->customer);
+            $payment_method = $this->stripe_object_id($subscription->default_payment_method);
+            if(!$payment_method && !empty($subscription->latest_invoice)) {
+                $invoice = $subscription->latest_invoice;
+
+                if(is_string($invoice)) {
+                    $invoice = $api->get_invoice($invoice);
+                }
+
+                if(is_wp_error($invoice)) {
+                    return $invoice;
+                }
+
+                if($invoice) {
+                    $payment_method = $this->stripe_object_id($invoice->default_payment_method);
+                    $intent = isset($invoice->payment_intent) ? $invoice->payment_intent : null;
+
+                    if(!$payment_method && !$intent && !empty($invoice->id)) {
+                        $invoice = $api->get_invoice($invoice->id);
+                        if(is_wp_error($invoice)) {
+                            return $invoice;
+                        }
+
+                        if($invoice && !empty($invoice->payments) && is_array($invoice->payments)) {
+                            $payments = $invoice->payments;
+                            $last_payment = end($payments);
+                            $payment = is_object($last_payment) ? $last_payment->payment : (isset($last_payment['payment']) ? $last_payment['payment'] : null);
+                            if(is_array($payment) && isset($payment['payment_intent'])) {
+                                $intent = $payment['payment_intent'];
+                            } elseif(is_object($payment) && isset($payment->payment_intent)) {
+                                $intent = $payment->payment_intent;
+                            }
+                        }
+                    }
+                    if(!$payment_method && $intent) {
+                        if(is_string($intent)) {
+                            $intent = $api->get_payment_intent($intent);
+                        }
+
+                        if(is_wp_error($intent)) {
+                            return $intent;
+                        }
+
+                        if(is_object($intent)) {
+                            $payment_method = $this->stripe_object_id($intent->payment_method);
+                        } elseif(is_array($intent) && isset($intent['payment_method'])) {
+                            $payment_method = $this->stripe_object_id($intent['payment_method']);
+                        }
+                    }
+                }
+            }
+        } else {
+            $intent = $api->get_payment_intent($transaction_id);
+
+            if(is_wp_error($intent)) {
+                return $intent;
+            }
+
+            if(!$intent) {
+                return new WP_Error('stripe_intent_not_found', 'The Stripe payment intent could not be found.');
+            }
+
+            $customer_id = $this->stripe_object_id($intent->customer);
+            $payment_method = $this->stripe_object_id($intent->payment_method);
+        }
+
+        if(!$customer_id || !$payment_method) {
+            return new WP_Error('stripe_payment_details_missing', 'The Stripe customer or payment method is not available.');
+        }
+
+        return array('customer' => $customer_id, 'payment_method' => $payment_method);
+    }
+
+    private function is_stripe_ajax_payment($entry, $form) {
+        return defined('GF_STRIPE_VERSION') && version_compare(GF_STRIPE_VERSION, '7.0', '>=') && function_exists('gf_stripe') && gf_stripe()->is_refactored_payment_method($form) && gf_stripe()->is_payment_gateway($entry['id']);
+    }
+
+    public function stripe_delay_feed($is_delayed, $form, $entry, $slug) {
+        if($is_delayed || $slug !== $this->get_slug() || !$this->is_stripe_ajax_payment($entry, $form)) {
+            return $is_delayed;
+        }
+
+        return !in_array(isset($entry['payment_status']) ? $entry['payment_status'] : '', array('Paid', 'Active', 'Authorized'), true);
+    }
+
+    public function stripe_process_completed_feed($entry, $action) {
+        if(!isset($entry['id'], $entry['form_id'], $entry['payment_status']) ||
+            !in_array($entry['payment_status'], array('Paid', 'Active', 'Authorized'), true) ||
+            !(in_array(isset($action['type']) ? $action['type'] : '', array('complete_payment', 'create_subscription'), true) ||
+                (isset($action['transaction_type']) && $action['transaction_type'] === 'authorization'))) {
+            return;
+        }
+
+        $form = GFAPI::get_form($entry['form_id']);
+
+        if(!$form || is_wp_error($form) || !$this->is_stripe_ajax_payment($entry, $form)) {
+            return;
+        }
+
+        $this->maybe_process_feed($entry, $form);
+    }
+
     public function stripe_payment_intent($charge_meta, $feed, $submission_data, $form, $entry) {
         $charge_meta['setup_future_usage'] = 'off_session';
         return $charge_meta;
@@ -1158,6 +1341,21 @@ class GFProfilerCommon extends GFFeedAddOn {
     public function stripe_elements_setup($intent_information, $feed, $form) {
         $intent_information['setup_future_usage'] = 'off_session';
         return $intent_information; 
+    }
+
+    public function stripe_elements_enqueue($form) {
+
+        if(!defined('GF_STRIPE_VERSION') || version_compare(GF_STRIPE_VERSION, '7.0', '<') || !function_exists('gf_stripe') || !gf_stripe()->is_payment_element_enabled($form)) {
+            return;
+        }
+
+        wp_enqueue_script(
+            'profiler-stripe-elements',
+            plugin_dir_url(__FILE__) . 'stripe-elements.js',
+            array('gform_gravityforms_utils'),
+            filemtime(plugin_dir_path(__FILE__) . 'stripe-elements.js'),
+            true
+        );
     }
 
     public function stripe_payment_description($description, $strings, $entry, $submission_data, $feed) {
@@ -1255,9 +1453,7 @@ class GFProfilerCommon extends GFFeedAddOn {
             // Check if the supplied Payment Intent ID was created in the last 2 minutes.
             // This is a basic check to ensure older PIs can't be manipulated by a malicious user.
             try {
-                if(!class_exists('\Stripe\Stripe')) {
-                    require_once(plugin_dir_path(__DIR__) . 'gravityformsstripe/includes/autoload.php');
-                }
+                $this->load_stripe_sdk();
 
                 // Set Stripe API key.
                 $stripe_options = get_option('gravityformsaddon_gravityformsstripe_settings');
@@ -1333,9 +1529,7 @@ class GFProfilerCommon extends GFFeedAddOn {
         }
 
         try {
-            if(!class_exists('\Stripe\Stripe')) {
-                require_once(plugin_dir_path(__DIR__) . 'gravityformsstripe/includes/autoload.php');
-            }
+            $this->load_stripe_sdk();
 
             // Set Stripe API key.
             $stripe_options = get_option('gravityformsaddon_gravityformsstripe_settings');
