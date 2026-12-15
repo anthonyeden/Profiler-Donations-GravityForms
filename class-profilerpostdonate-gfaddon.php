@@ -71,19 +71,19 @@ class GFProfilerPostDonate extends GFProfilerCommon {
         );
 
         $fields[] = array(
-            "label" => 'Existing Profiler Integeration ID',
+            "label" => 'Existing GF Entry ID',
             "type" => "select",
-            "name" => "profilerdonation_profilerid",
-            "tooltip" => 'Link it to a Hidden field that will hold the existing Profiler Integeration ID',
+            "name" => "profilerdonation_gfentryid",
+            "tooltip" => 'Link it to the Hidden field populated by GF_ENTRY_ID. Entry/form tokens use this entry to look up the Profiler ID; legacy tokens use the supplied Integration ID.',
             "required" => false,
             "choices" => $hiddenFields
         );
 
         $fields[] = array(
-            "label" => 'Existing GF Entry ID',
+            "label" => 'Existing Profiler Integration ID',
             "type" => "select",
-            "name" => "profilerdonation_gfentryid",
-            "tooltip" => 'Link it to a Hidden field that will hold the existing Gravity Forms Entry ID',
+            "name" => "profilerdonation_profilerid",
+            "tooltip" => 'Optionally link it to the Hidden field populated by PF_RAPID_ID. Requires the Integration ID/Entry ID security token. Leave unmapped for entry-based lookup.',
             "required" => false,
             "choices" => $hiddenFields
         );
@@ -92,7 +92,7 @@ class GFProfilerPostDonate extends GFProfilerCommon {
             "label" => 'User-Submitted Token',
             "type" => "select",
             "name" => "profilerdonation_token",
-            "tooltip" => 'Link it to a Hidden field that will hold the existing generated token',
+            "tooltip" => 'Link it to a Hidden field that will hold the existing generated token.',
             "required" => false,
             "choices" => $hiddenFields
         );
@@ -118,23 +118,56 @@ class GFProfilerPostDonate extends GFProfilerCommon {
         $postData['comments'] = trim($comments);
 
         $gfEntryId = $this->get_field_value($form, $entry, $feed['meta']['profilerdonation_gfentryid']);
-        $pfIntegrationId = $this->get_field_value($form, $entry, $feed['meta']['profilerdonation_profilerid']);
         $token = $this->get_field_value($form, $entry, $feed['meta']['profilerdonation_token']);
 
-        $token_required = md5(crypt($pfIntegrationId . "/" . $gfEntryId, '$6$rounds=5000$' . md5(NONCE_SALT) . '$'));
-
-        if($token !== $token_required) {
-            $entry[$feed['meta']['profilerdonation_logs']] = "Invalid security token was provided!";
-            GFAPI::update_entry($entry);
+        if(!is_scalar($gfEntryId) || !ctype_digit((string)$gfEntryId) || (int)$gfEntryId <= 0) {
+            GFAPI::add_note($entry['id'], 0, '', 'Post-donation Profiler submission skipped: invalid original Gravity Forms Entry ID.', $this->_slug, 'error');
             return false;
         }
 
-        $originalEntryTime = GFAPI::get_entry($gfEntryId)['date_created'];
+        $originalEntry = GFAPI::get_entry($gfEntryId);
+        if(!$originalEntry || is_wp_error($originalEntry)) {
+            GFAPI::add_note($entry['id'], 0, '', 'Post-donation Profiler submission skipped: original Gravity Forms entry could not be found.', $this->_slug, 'error');
+            return false;
+        }
+
+        // Prefer entry-based lookup even when a legacy ID field is still mapped.
+        $token_required = hash_hmac('sha256', 'hope-donate-postdonate|' . $gfEntryId . '|' . $originalEntry['form_id'], NONCE_SALT);
+
+        $entry_based = is_string($token) && hash_equals($token_required, $token);
+        $pfIntegrationId = '';
+        $legacy_valid = false;
+
+        if(!$entry_based && is_string($token) && !empty($feed['meta']['profilerdonation_profilerid'])) {
+            $pfIntegrationId = $this->get_field_value($form, $entry, $feed['meta']['profilerdonation_profilerid']);
+
+            if(is_scalar($pfIntegrationId) && (string)$pfIntegrationId !== '') {
+                $legacy_token = md5(crypt($pfIntegrationId . '/' . $gfEntryId, '$6$rounds=5000$' . md5(NONCE_SALT) . '$'));
+                $legacy_valid = hash_equals($legacy_token, $token);
+            }
+        }
+
+        if(!$entry_based && !$legacy_valid) {
+            GFAPI::add_note($entry['id'], 0, '', 'Post-donation Profiler submission skipped: invalid security token.', $this->_slug, 'error');
+            return false;
+        }
+
+        $originalEntryTime = $originalEntry['date_created'];
 
         if(strtotime($originalEntryTime) <= time() - 3600) {
             // Don't allow entries older than 1hr
-            $entry[$feed['meta']['profilerdonation_logs']] = "Original Gravity Forms entry is too old - it was created " . $originalEntryTime;
-            GFAPI::update_entry($entry);
+            GFAPI::add_note($entry['id'], 0, '', 'Post-donation Profiler submission skipped: original Gravity Forms entry is more than one hour old.', $this->_slug, 'error');
+            return false;
+        }
+
+        if($entry_based) {
+            $pfIntegrationId = gform_get_meta($gfEntryId, 'profiler_integrationid');
+        }
+
+        if(empty($pfIntegrationId)) {
+            $note = 'Post-donation Profiler submission skipped: no Profiler integration ID is saved on donation entry #' . $gfEntryId . '. Post-donation entry #' . $entry['id'] . ' was not sent to Profiler.';
+            GFAPI::add_note($entry['id'], 0, '', $note, $this->_slug, 'error');
+            GFAPI::add_note($gfEntryId, 0, '', $note, $this->_slug, 'error');
             return false;
         }
 

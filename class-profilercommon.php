@@ -38,7 +38,9 @@ class GFProfilerCommon extends GFFeedAddOn {
         // Stripe - allow immediate refund upon payment success - Designed for Card Update workflows
         add_filter('gform_form_settings_fields',                        array($this, 'stripe_refund_form_setting'), 10, 2);
         add_filter('gform_stripe_payment_element_authorization_only',   array($this, 'stripe_elements_authorization_only'), 10, 3);
+        add_filter('gform_stripe_charge_authorization_only',            array($this, 'stripe_card_authorization_only'), 10, 5);
         add_action('gform_after_submission',                            array($this, 'stripe_pre_auth_after_submission'), 10, 2);
+        add_action('gform_post_payment_action',                         array($this, 'stripe_pre_auth_after_payment'), 20, 2);
         add_action('gform_profiler_stripe_pre_auth_cancel',             array($this, 'stripe_pre_auth_cancel'), 10, 2);
 
         // Workaround for change/bug introduced in v2.9.1
@@ -1432,69 +1434,76 @@ class GFProfilerCommon extends GFFeedAddOn {
         return true;
     }
 
-    public function stripe_pre_auth_after_submission($entry, $form) {
-        // This is called after the form is submitted. It triggers a pre-auth cancellation.
+    public function stripe_card_authorization_only($result, $feed, $submission_data, $form, $entry) {
+        return $this->stripe_elements_authorization_only($result, $form, $feed);
+    }
 
+    public function stripe_pre_auth_after_payment($entry, $action) {
+        if(!isset($entry['payment_status'], $entry['form_id']) || $entry['payment_status'] !== 'Authorized') {
+            return;
+        }
+
+        $form = GFAPI::get_form($entry['form_id']);
+
+        if(!$form || is_wp_error($form)) {
+            GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth - Failed to load form for cancellation scheduling.', $this->_slug, 'error');
+            return;
+        }
+
+        $this->stripe_pre_auth_after_submission($entry, $form);
+    }
+
+    public function stripe_pre_auth_after_submission($entry, $form) {
         if(!isset($form['stripe_immediate_refund']) || $form['stripe_immediate_refund'] != 1) {
             return;
         }
 
-        // Prevent this function from running multiple times for the same entry
-        static $setup_events_already = array();
-        if(in_array($entry['id'], $setup_events_already)) {
+        // Stripe 7 saves the entry before creating or authorizing its Payment Intent.
+        if($this->is_stripe_ajax_payment($entry, $form) &&
+            (!isset($entry['payment_status']) || $entry['payment_status'] !== 'Authorized')) {
             return;
-        } else {
-            $setup_events_already[] = $entry['id'];
         }
 
-        if(isset($_GET['payment_intent']) && !empty($_GET['payment_intent'])) {
-            // Store the submitted PI as meta - GF has a bug where pre-auth's are deemed to 'fail' and don't store the Transaction ID
+        $args = array((int)$entry['id'], (int)$form['id']);
 
-            // Check if the supplied Payment Intent ID was created in the last 2 minutes.
-            // This is a basic check to ensure older PIs can't be manipulated by a malicious user.
-            try {
-                $this->load_stripe_sdk();
+        if(gform_get_meta($entry['id'], 'stripe_pre_auth_cancel_id') || wp_next_scheduled('gform_profiler_stripe_pre_auth_cancel', $args)) {
+            return;
+        }
 
-                // Set Stripe API key.
-                $stripe_options = get_option('gravityformsaddon_gravityformsstripe_settings');
-                \Stripe\Stripe::setApiKey($stripe_options[$stripe_options['api_mode'] . '_secret_key']);
-
-            } catch(Exception $e) {
-                error_log("STRIPE/PROFILER PRE-AUTH CANCEL VERIFY SETUP ERROR: " . print_r($e, true));
-                GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Verify Cancel - Failed. Error Technical Information (Setup): ' . $e->getMessage(), $this->_slug, 'error');
-                return;
+        try {
+            if(empty($entry['transaction_id']) || strpos($entry['transaction_id'], 'pi_') !== 0 || !function_exists('gf_stripe') || !gf_stripe()->is_payment_gateway($entry['id'])) {
+                throw new RuntimeException('No Stripe Payment Intent is associated with this entry.');
             }
 
-            try {
-                $payment_intent = \Stripe\PaymentIntent::retrieve($entry['transaction_id']);
+            $api = $this->stripe_api_for_entry($entry, $form);
 
-                // Check age of PI
-                $pi_created_time = $payment_intent->created;
-                $current_time = time();
-                $age_of_pi = $current_time - $pi_created_time;
-
-                if($age_of_pi <= 300) {
-                    // If the PI was created in the last 5 minutes, we can be reasonably sure it's the correct PI and not a manipulated older PI
-                    GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Verify - Successful. Payment Intent ID: ' . $payment_intent->id, $this->_slug, 'success');
-
-                    // Store the Payment Intent ID
-                    gform_add_meta($entry['id'], 'stripe_pre_auth_transaction_id', $_GET['payment_intent'], $form['id']);
-
-                    // Create a once-off scheduled task to cancel the pre-auth after submission.
-                    if(!wp_next_scheduled('gform_profiler_stripe_pre_auth_cancel', array($entry['id'], $form['id']))) {
-                        GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth - This pre-authorised payment will be cancelled shortly due to form settings.', $this->_slug, 'success');
-                        wp_schedule_single_event(time() + 30, 'gform_profiler_stripe_pre_auth_cancel', array($entry['id'], $form['id']));
-                    }
-
-                } else {
-                    // The PI is too old - log an error
-                    GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Verify - Error. The Payment Intent associated with this entry was created more than 5 minutes ago. It can\'t be cancelled. Payment Intent ID: ' . $payment_intent->id, $this->_slug, 'warning');
-                }
-
-            } catch(Exception $e) {
-                error_log("STRIPE/PROFILER PRE-AUTH VERIFY ERROR: " . print_r($e, true));
-                GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Verify - Failed. Error Technical Information: ' . $e->getMessage(), $this->_slug, 'error');
+            if(is_wp_error($api)) {
+                throw new RuntimeException($api->get_error_message());
             }
+
+            $intent = $api->get_payment_intent($entry['transaction_id']);
+
+            if(is_wp_error($intent)) {
+                throw new RuntimeException($intent->get_error_message());
+            }
+
+            if(!$intent || $intent->status !== 'requires_capture') {
+                throw new RuntimeException('The Payment Intent is not awaiting capture.');
+            }
+
+            gform_update_meta($entry['id'], 'stripe_pre_auth_transaction_id', $entry['transaction_id'], $form['id']);
+
+            $scheduled = wp_schedule_single_event(time() + 30, 'gform_profiler_stripe_pre_auth_cancel', $args, true);
+
+            if(is_wp_error($scheduled) || !$scheduled) {
+                throw new RuntimeException(is_wp_error($scheduled) ? $scheduled->get_error_message() : 'The cancellation task could not be scheduled.');
+            }
+
+            GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Verify - Successful. Payment Intent ID: ' . $intent->id, $this->_slug, 'success');
+            GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth - This pre-authorised payment will be cancelled shortly due to form settings.', $this->_slug, 'success');
+        } catch(Exception $e) {
+            error_log('STRIPE/PROFILER PRE-AUTH VERIFY ERROR: ' . $e->getMessage());
+            GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Verify - Failed. Error Technical Information: ' . $e->getMessage(), $this->_slug, 'error');
         }
     }
 
@@ -1504,12 +1513,22 @@ class GFProfilerCommon extends GFFeedAddOn {
         $entry = GFAPI::get_entry($entry_id);
         $form = GFAPI::get_form($form_id);
 
+        if(!$entry || is_wp_error($entry)) {
+            error_log('STRIPE/PROFILER PRE-AUTH CANCEL ERROR: Could not load entry #' . (int)$entry_id);
+            return;
+        }
+
+        if(!$form || is_wp_error($form) || $entry['form_id'] != $form_id) {
+            GFAPI::add_note($entry_id, 0, '', 'Stripe Pre-Auth Cancel - Failed. The associated form could not be loaded or does not match the entry.', $this->_slug, 'error');
+            return;
+        }
+
         if(!isset($form['stripe_immediate_refund']) || $form['stripe_immediate_refund'] != 1) {
             return $entry;
         }
 
         if(gform_get_meta($entry['id'], 'stripe_pre_auth_cancel_id') != false) {
-            // If refund has already been processed, don't try and refund again
+            // Cancellation may be handled by another Profiler add-on instance.
             return $entry;
         }
 
@@ -1529,34 +1548,54 @@ class GFProfilerCommon extends GFFeedAddOn {
         }
 
         try {
-            $this->load_stripe_sdk();
+            if(!function_exists('gf_stripe') || !gf_stripe()->is_payment_gateway($entry_id)) {
+                throw new RuntimeException('This entry is not associated with the Stripe gateway.');
+            }
 
-            // Set Stripe API key.
-            $stripe_options = get_option('gravityformsaddon_gravityformsstripe_settings');
-            \Stripe\Stripe::setApiKey($stripe_options[$stripe_options['api_mode'] . '_secret_key']);
+            $api = $this->stripe_api_for_entry($entry, $form);
 
-        } catch(Exception $e) {
-            error_log("STRIPE/PROFILER PRE-AUTH CANCEL SETUP ERROR: " . print_r($e, true));
-            GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Cancel - Failed. Error Technical Information (Setup): ' . $e->getMessage(), $this->_slug, 'error');
-            return;
-        }
+            if(is_wp_error($api)) {
+                throw new RuntimeException($api->get_error_message());
+            }
 
-        try {
-            $payment_intent = \Stripe\PaymentIntent::retrieve($entry['transaction_id']);
+            $payment_intent = $api->get_payment_intent($entry['transaction_id']);
+
+            if(is_wp_error($payment_intent)) {
+                throw new RuntimeException($payment_intent->get_error_message());
+            }
+
+            if(!$payment_intent) {
+                throw new RuntimeException('The Payment Intent could not be found.');
+            }
 
             if($payment_intent->status == "canceled") {
-                // If the payment intent isn't in a pre-auth state, don't try and cancel
+                gform_update_meta($entry['id'], 'stripe_pre_auth_cancel_id', $payment_intent->id, $form['id']);
+
                 GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Cancel - Not Required. Payment Intent is already in canceled state.', $this->_slug, 'info');
+
                 return;
             }
 
-            $refund = $payment_intent->cancel();
+            if($payment_intent->status !== 'requires_capture') {
+                throw new RuntimeException('The Payment Intent is not awaiting capture; it will not be cancelled.');
+            }
 
-            GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Cancel - Successful. Refund ID: ' . $refund->id, $this->_slug, 'success');
-            gform_add_meta($entry['id'], 'stripe_pre_auth_cancel_id', $refund->id, $form['id']);
+            $cancelled = $api->cancel_payment_intent($entry['transaction_id']);
+
+            if(is_wp_error($cancelled)) {
+                throw new RuntimeException($cancelled->get_error_message());
+            }
+
+            if(!$cancelled || $cancelled->status !== 'canceled') {
+                throw new RuntimeException('Stripe did not confirm cancellation of the Payment Intent.');
+            }
+
+            GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Cancel - Successful. Payment Intent ID: ' . $cancelled->id, $this->_slug, 'success');
+
+            gform_update_meta($entry['id'], 'stripe_pre_auth_cancel_id', $cancelled->id, $form['id']);
 
         } catch(Exception $e) {
-            error_log("STRIPE/PROFILER PRE-AUTH CANCEL ERROR: " . print_r($e, true));
+            error_log('STRIPE/PROFILER PRE-AUTH CANCEL ERROR: ' . $e->getMessage());
             GFAPI::add_note($entry['id'], 0, '', 'Stripe Pre-Auth Cancel - Failed. Error Technical Information: ' . $e->getMessage(), $this->_slug, 'error');
         }
     }
