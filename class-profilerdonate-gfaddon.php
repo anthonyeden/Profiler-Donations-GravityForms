@@ -564,6 +564,8 @@ class GFProfilerDonate extends GFProfilerCommon {
         // Processes the feed and prepares to send it to Profiler
         // This can either do a gateway payment, or just an integration
 
+        $form = apply_filters('profiler_donation_form', $form, $entry, $feed);
+
         if($feed['meta']['profilerdonation_useasgateway'] == "true" && $fromValidatorProcessPFGateway == true) {
             $useAsGateway = true;
 
