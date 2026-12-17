@@ -2,8 +2,8 @@
 Contributors: anthonyeden
 Tags: gravity-forms, fundraising, crm, donation, profiler
 Requires at least: 6.0
-Tested up to: 7.1.5
-Stable tag: 2.8.0
+Tested up to: 7.2.0
+Stable tag: 2.9.0
 Requires PHP: 7.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -22,9 +22,16 @@ A Wordpress plugin to integrate your Gravity Forms with Profiler CRM. You can se
 
 == Changelog ==
 
-= 2.8.0 =
+= 2.9.0 =
 
 NOTE: When upgrading from Gravity Forms Stripe v6.0.3. to v7.0, please test your forms and integrations thoroughly. This is a major update, and things may break.
+
+NOTE: This is the last release that will support PHP 7.4. Please ensure your site is upgraded to a supported version of PHP.
+
+* Post-Donation: Add compatibility with the new Stripe + GF 7.0 AJAX submission flow. You may need to update your integrations, and if you use the 'Post-Donate' feature, you will need to adjust the way you pass tokens and integration IDs through to the post-donate form.
+* Stripe Pre-Auth: Update this to work with the new Stripe + GF 7.0 AJAX submission flow. The authorisation cancellation is scheduled after the webhook is received from Stripe.
+
+= 2.8.0 =
 
 * Stripe: Update the 'immediate refund' option to perform a pre-authorisation and cancellation (instead of capture and refund). This improves the experience for Pledge Update workflows.
 * Entry Metabox: Add support for multiple feeds per form
